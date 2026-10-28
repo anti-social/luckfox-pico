@@ -400,6 +400,22 @@ static const struct vm_special_mapping sigpage_mapping = {
 	.mremap = sigpage_mremap,
 };
 
+/*
+ * Page holding the per-chip id, allocated and populated by the
+ * rockchip-cpuinfo driver. NULL until that driver has probed; once set it
+ * stays valid for the life of the system (the driver is built in). When
+ * present it is mapped read-only into every process by
+ * arch_setup_additional_pages(), and its address is handed to userspace
+ * via the AT_CHIPID aux-vector entry.
+ */
+struct page *rockchip_chipid_page;
+EXPORT_SYMBOL(rockchip_chipid_page);
+
+static const struct vm_special_mapping chipid_mapping = {
+	.name  = "[chipid]",
+	.pages = &rockchip_chipid_page,
+};
+
 int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 {
 	struct mm_struct *mm = current->mm;
@@ -416,6 +432,8 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 
 	npages = 1; /* for sigpage */
 	npages += vdso_total_pages;
+	if (rockchip_chipid_page)
+		npages += 1; /* for the chip-id page, laid out after the vdso */
 
 	if (mmap_write_lock_killable(mm))
 		return -EINTR;
@@ -442,6 +460,19 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 	 * here.
 	 */
 	arm_install_vdso(mm, addr + PAGE_SIZE);
+
+	/* Map the chip-id page (read-only) at the end of the reserved region.
+	 * Failure is non-fatal: AT_CHIPID is then left 0 for this process.
+	 */
+	if (rockchip_chipid_page) {
+		unsigned long chipid_addr =
+			addr + ((1 + vdso_total_pages) << PAGE_SHIFT);
+
+		vma = _install_special_mapping(mm, chipid_addr, PAGE_SIZE,
+			VM_READ | VM_MAYREAD, &chipid_mapping);
+		if (!IS_ERR(vma))
+			mm->context.chipid = chipid_addr;
+	}
 
  up_fail:
 	mmap_write_unlock(mm);

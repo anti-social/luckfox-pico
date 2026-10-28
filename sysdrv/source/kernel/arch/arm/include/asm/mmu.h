@@ -12,6 +12,7 @@ typedef struct {
 #endif
 	unsigned int	vmalloc_seq;
 	unsigned long	sigpage;
+	unsigned long	chipid;		/* userspace addr of the chip-id page */
 #ifdef CONFIG_VDSO
 	unsigned long	vdso;
 #endif

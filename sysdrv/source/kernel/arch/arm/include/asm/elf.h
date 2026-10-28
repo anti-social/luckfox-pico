@@ -142,6 +142,14 @@ extern void elf_set_personality(const struct elf32_hdr *);
 do {								\
 	NEW_AUX_ENT(AT_SYSINFO_EHDR,				\
 		    (elf_addr_t)current->mm->context.vdso);	\
+	NEW_AUX_ENT(AT_CHIPID,					\
+		    (elf_addr_t)current->mm->context.chipid);	\
+} while (0)
+#else
+#define ARCH_DLINFO						\
+do {								\
+	NEW_AUX_ENT(AT_CHIPID,					\
+		    (elf_addr_t)current->mm->context.chipid);	\
 } while (0)
 #endif
 #define ARCH_HAS_SETUP_ADDITIONAL_PAGES 1

@@ -141,20 +141,6 @@ static int rockchip_cpuinfo_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int rockchip_cpuinfo_remove(struct platform_device *pdev)
-{
-#ifdef CONFIG_ARM
-	/*
-	 * Stop handing the page to new execs. Processes that already mapped
-	 * it keep their VMA pointing at the page, so it is never freed (a
-	 * re-probe reuses it) to avoid a use-after-free of live mappings.
-	 */
-	rockchip_chipid_page = NULL;
-#endif
-
-	return 0;
-}
-
 static const struct of_device_id rockchip_cpuinfo_of_match[] = {
 	{ .compatible = "rockchip,cpuinfo", },
 	{ },
@@ -163,10 +149,15 @@ MODULE_DEVICE_TABLE(of, rockchip_cpuinfo_of_match);
 
 static struct platform_driver rockchip_cpuinfo_driver = {
 	.probe = rockchip_cpuinfo_probe,
-	.remove = rockchip_cpuinfo_remove,
 	.driver = {
 		.name = "rockchip-cpuinfo",
 		.of_match_table = rockchip_cpuinfo_of_match,
+		/*
+		 * The chip-id page is resolved lazily through
+		 * rockchip_chipid_page on first access, so it must never be
+		 * withdrawn once published: forbid sysfs unbind.
+		 */
+		.suppress_bind_attrs = true,
 	},
 };
 

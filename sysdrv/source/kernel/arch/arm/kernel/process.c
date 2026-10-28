@@ -403,7 +403,8 @@ static const struct vm_special_mapping sigpage_mapping = {
 /*
  * Page holding the per-chip id, allocated and populated by the
  * rockchip-cpuinfo driver. NULL until that driver has probed; once set it
- * stays valid for the life of the system (the driver is built in). When
+ * is never cleared, since special_mapping_fault() resolves it lazily on a
+ * process's first access and a NULL here would SIGBUS live mappings. When
  * present it is mapped read-only into every process by
  * arch_setup_additional_pages(), and its address is handed to userspace
  * via the AT_CHIPID aux-vector entry.

@@ -424,6 +424,8 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 	unsigned long npages;
 	unsigned long addr;
 	unsigned long hint;
+	/* Sample once: the driver may publish the page concurrently. */
+	struct page *chipid_page = READ_ONCE(rockchip_chipid_page);
 	int ret = 0;
 
 	if (!signal_page)
@@ -433,7 +435,7 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 
 	npages = 1; /* for sigpage */
 	npages += vdso_total_pages;
-	if (rockchip_chipid_page)
+	if (chipid_page)
 		npages += 1; /* for the chip-id page, laid out after the vdso */
 
 	if (mmap_write_lock_killable(mm))
@@ -465,7 +467,7 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 	/* Map the chip-id page (read-only) at the end of the reserved region.
 	 * Failure is non-fatal: AT_CHIPID is then left 0 for this process.
 	 */
-	if (rockchip_chipid_page) {
+	if (chipid_page) {
 		unsigned long chipid_addr =
 			addr + ((1 + vdso_total_pages) << PAGE_SHIFT);
 

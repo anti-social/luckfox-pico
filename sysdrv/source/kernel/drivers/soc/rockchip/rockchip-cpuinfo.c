@@ -133,9 +133,13 @@ static int rockchip_cpuinfo_probe(struct platform_device *pdev)
 #endif
 
 #ifdef CONFIG_ARM
-	/* Publish so every process gets it auto-mapped. */
+	/*
+	 * Publish so every process gets it auto-mapped. Release ordering
+	 * makes the id/serial stores above visible before the pointer.
+	 */
 	if (rk_chipid_page)
-		rockchip_chipid_page = virt_to_page(rk_chipid_page);
+		smp_store_release(&rockchip_chipid_page,
+				  virt_to_page(rk_chipid_page));
 #endif
 
 	return 0;

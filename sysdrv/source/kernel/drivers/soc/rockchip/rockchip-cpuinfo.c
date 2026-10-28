@@ -12,10 +12,8 @@
  */
 
 #include <linux/crc32.h>
-#include <linux/fs.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
-#include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
@@ -27,15 +25,19 @@
 unsigned long rockchip_soc_id;
 EXPORT_SYMBOL(rockchip_soc_id);
 
+#ifdef CONFIG_ARM
 /*
- * One read-only page exposed to userspace via mmap() on /dev/chipid.
+ * One read-only page that the ARM arch code (arch/arm/kernel/process.c) maps
+ * into every process, reporting its address through the AT_CHIPID aux-vector
+ * entry. Only on 32-bit ARM (RV1103/RV1106); other Rockchip SoCs built from
+ * this driver (e.g. arm64 rk3568) don't expose it.
  * Layout (offsets from the start of the mapped page):
  *   0x00  16 bytes  raw per-chip OTP unique id (same byte order as the
  *                   value hashed into /proc/cpuinfo "Serial")
  *   0x10  u32       system_serial_low  (crc32, NO_GKI builds only)
  *   0x14  u32       system_serial_high (crc32, NO_GKI builds only)
- * The rest of the page is zero. Userspace maps PAGE_SIZE once and then
- * reads the id as ordinary memory, with no further syscalls.
+ * The rest of the page is zero. Userspace reads the id as ordinary memory,
+ * with no syscalls.
  */
 #define CHIPID_OFF_RAW		0x00
 #define CHIPID_OFF_SERIAL_LO	0x10
@@ -43,46 +45,8 @@ EXPORT_SYMBOL(rockchip_soc_id);
 
 static void *rk_chipid_page;
 
-#ifdef CONFIG_ARM
-/*
- * Published to the ARM arch code (arch/arm/kernel/process.c), which maps the
- * same page read-only into every process and reports its address through the
- * AT_CHIPID aux-vector entry. Only defined on 32-bit ARM; other Rockchip SoCs
- * built from this driver (e.g. arm64 rk3568) use /dev/chipid only.
- */
 extern struct page *rockchip_chipid_page;
 #endif
-
-static int rk_chipid_mmap(struct file *file, struct vm_area_struct *vma)
-{
-	unsigned long size = vma->vm_end - vma->vm_start;
-
-	if (!rk_chipid_page)
-		return -ENODEV;
-	if (vma->vm_pgoff != 0 || size > PAGE_SIZE)
-		return -EINVAL;
-	/* Enforce a read-only, non-executable mapping. */
-	if (vma->vm_flags & VM_WRITE)
-		return -EPERM;
-	vma->vm_flags &= ~(VM_MAYWRITE | VM_EXEC | VM_MAYEXEC);
-
-	return remap_pfn_range(vma, vma->vm_start,
-			       page_to_pfn(virt_to_page(rk_chipid_page)),
-			       size, vma->vm_page_prot);
-}
-
-static const struct file_operations rk_chipid_fops = {
-	.owner  = THIS_MODULE,
-	.mmap   = rk_chipid_mmap,
-	.llseek = noop_llseek,
-};
-
-static struct miscdevice rk_chipid_misc = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name  = "chipid",
-	.fops  = &rk_chipid_fops,
-	.mode  = 0444,
-};
 
 static int rockchip_cpuinfo_probe(struct platform_device *pdev)
 {
@@ -143,26 +107,15 @@ static int rockchip_cpuinfo_probe(struct platform_device *pdev)
 
 	dev_info(dev, "SoC\t\t: %lx\n", rockchip_soc_id);
 
-	/* Stage the raw unique id into the mmap-able page. */
-	if (!rk_chipid_page) {
-		rk_chipid_page = (void *)get_zeroed_page(GFP_KERNEL);
-		if (rk_chipid_page) {
-			memcpy(rk_chipid_page + CHIPID_OFF_RAW, buf, 16);
-			if (misc_register(&rk_chipid_misc)) {
-				dev_warn(dev, "chipid: misc_register failed\n");
-				free_page((unsigned long)rk_chipid_page);
-				rk_chipid_page = NULL;
-			}
 #ifdef CONFIG_ARM
-			/* Publish so every process gets it auto-mapped. */
-			if (rk_chipid_page)
-				rockchip_chipid_page =
-					virt_to_page(rk_chipid_page);
+	/* Stage the raw unique id into the page mapped into every process. */
+	if (!rk_chipid_page)
+		rk_chipid_page = (void *)get_zeroed_page(GFP_KERNEL);
+	if (rk_chipid_page)
+		memcpy(rk_chipid_page + CHIPID_OFF_RAW, buf, 16);
+	else
+		dev_warn(dev, "chipid: page alloc failed\n");
 #endif
-		} else {
-			dev_warn(dev, "chipid: page alloc failed\n");
-		}
-	}
 
 #ifdef CONFIG_NO_GKI
 	system_serial_low = crc32(0, buf, 8);
@@ -171,10 +124,18 @@ static int rockchip_cpuinfo_probe(struct platform_device *pdev)
 	dev_info(dev, "Serial\t\t: %08x%08x\n",
 		 system_serial_high, system_serial_low);
 
+#ifdef CONFIG_ARM
 	if (rk_chipid_page) {
 		*(u32 *)(rk_chipid_page + CHIPID_OFF_SERIAL_LO) = system_serial_low;
 		*(u32 *)(rk_chipid_page + CHIPID_OFF_SERIAL_HI) = system_serial_high;
 	}
+#endif
+#endif
+
+#ifdef CONFIG_ARM
+	/* Publish so every process gets it auto-mapped. */
+	if (rk_chipid_page)
+		rockchip_chipid_page = virt_to_page(rk_chipid_page);
 #endif
 
 	return 0;
@@ -182,19 +143,14 @@ static int rockchip_cpuinfo_probe(struct platform_device *pdev)
 
 static int rockchip_cpuinfo_remove(struct platform_device *pdev)
 {
-	if (rk_chipid_page) {
 #ifdef CONFIG_ARM
-		/*
-		 * Stop handing the page to new execs. Processes that already
-		 * mapped it keep their VMA pointing at the page, so only free
-		 * it when the driver is built in (never removed). Leave it
-		 * allocated here to avoid a use-after-free of live mappings.
-		 */
-		rockchip_chipid_page = NULL;
+	/*
+	 * Stop handing the page to new execs. Processes that already mapped
+	 * it keep their VMA pointing at the page, so it is never freed (a
+	 * re-probe reuses it) to avoid a use-after-free of live mappings.
+	 */
+	rockchip_chipid_page = NULL;
 #endif
-		misc_deregister(&rk_chipid_misc);
-		rk_chipid_page = NULL;
-	}
 
 	return 0;
 }

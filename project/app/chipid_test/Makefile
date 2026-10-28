@@ -29,4 +29,4 @@ distclean:
 	@rm -rf $(CURRENT_DIR)/$(PKG_BIN) $(CURRENT_DIR)/$(PKG_INSTALL_DIR)
 
 info:
-	@echo "chipid_test: reads per-chip id via AT_CHIPID (fallback /dev/chipid)"
+	@echo "chipid_test: reads per-chip id via AT_CHIPID"

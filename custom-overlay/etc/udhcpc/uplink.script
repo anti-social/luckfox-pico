@@ -7,11 +7,13 @@
 #
 #   iface eth0.3 inet dhcp
 #       script /etc/udhcpc/uplink.script
+#       uplink-name fiber       # optional, defaults to the interface name
 #       uplink-table 101        # routing table for this uplink's default route
 #       uplink-pref 1020        # rule preference; lower wins
 #
 #   iface eth0.2 inet dhcp
 #       script /etc/udhcpc/uplink.script
+#       uplink-name dsl
 #       uplink-table 102
 #       uplink-pref 1030
 #
@@ -27,6 +29,7 @@
 #
 # The uplink's state is published in /var/run/uplink/<interface> for
 # uplink-failover.sh, as KEY=value lines:
+#   NAME=fiber
 #   TABLE=101
 #   PREF=1020
 #   GATEWAY=192.168.101.1     (empty while there is no lease)
@@ -36,6 +39,7 @@
 STOCK=/usr/share/udhcpc/default.script
 STATE_DIR=/var/run/uplink
 MAIN_ONLY_PREF=1000
+NAME="${IF_UPLINK_NAME:-$interface}"
 TABLE="${IF_UPLINK_TABLE:-}"
 PREF="${IF_UPLINK_PREF:-}"
 
@@ -58,7 +62,7 @@ ensure_rule() {
 # write_state <gateway or empty>
 write_state() {
 	mkdir -p "$STATE_DIR"
-	printf 'TABLE=%s\nPREF=%s\nGATEWAY=%s\n' "$TABLE" "$PREF" "$1" \
+	printf 'NAME=%s\nTABLE=%s\nPREF=%s\nGATEWAY=%s\n' "$NAME" "$TABLE" "$PREF" "$1" \
 		> "$STATE_DIR/$interface.tmp" &&
 		mv -f "$STATE_DIR/$interface.tmp" "$STATE_DIR/$interface"
 }

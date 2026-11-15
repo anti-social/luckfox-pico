@@ -12,6 +12,7 @@
 #     traffic, so a lost lease already falls through to the next uplink.
 #   * Each uplink is described by STATE_DIR/<iface> (written by uplink.script;
 #     a static or PPP uplink can write it from a post-up hook):
+#       NAME=<uplink name, defaults to the interface name>
 #       TABLE=<routing table>
 #       PREF=<rule preference, lower = preferred>
 #       GATEWAY=<gateway, empty without a lease>
@@ -31,6 +32,7 @@
 #     before failback to it.
 #   * Any switch is additionally rate-limited by MIN_SWITCH_INTERVAL, so no
 #     more than one route change per that many seconds.
+#   * The name of the active uplink is kept in ACTIVE_FILE (one line).
 #
 # Usage:
 #   uplink-failover.sh [-c /etc/uplink-failover.conf] [--once] [--dry-run] [-v]
@@ -45,12 +47,16 @@ set -uo pipefail
 # Configuration — override in the config file, not here.
 ##############################################################################
 
-# Uplink interfaces to manage. Empty = every uplink that has a state file.
-# Their order does not matter: uplinks are ranked by PREF.
+# Uplinks to manage, by name or interface. Empty = every uplink that has a
+# state file. Their order does not matter: uplinks are ranked by PREF.
 UPLINKS=()
 
-# Where /etc/udhcpc/uplink.script publishes each uplink's TABLE/PREF/GATEWAY.
+# Where /etc/udhcpc/uplink.script publishes each uplink's
+# NAME/TABLE/PREF/GATEWAY.
 STATE_DIR="/var/run/uplink"
+
+# File holding the name of the active uplink. Must not be inside STATE_DIR.
+ACTIVE_FILE="/var/run/uplink-active"
 
 # Preference of the failover rule. Must be higher than 1000 and lower (higher
 # priority) than every uplink-pref.
@@ -85,7 +91,8 @@ REQUIRE_BACKUP_HEALTHY=1
 FLUSH_CONNTRACK=1
 
 # Optional command run after every switch. Receives "main" (the best-ranked
-# uplink became active) or "backup" as $1 and the active interface as $2.
+# uplink became active) or "backup" as $1, the active interface as $2 and
+# the active uplink's name as $3.
 ON_SWITCH=""
 
 CONFIG_FILE="/etc/uplink-failover.conf"
@@ -104,7 +111,7 @@ while [[ $# -gt 0 ]]; do
         --once)       RUN_ONCE=1; shift ;;
         --dry-run)    DRY_RUN=1; shift ;;
         -v|--verbose) VERBOSE=1; shift ;;
-        -h|--help)    sed -n '2,41p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,43p' "$0"; exit 0 ;;
         *)            echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -162,12 +169,18 @@ if ! [[ "$OVERRIDE_PREF" =~ ^[0-9]+$ ]] || (( OVERRIDE_PREF <= 1000 || OVERRIDE_
     exit 1
 fi
 
+if [[ -z "$ACTIVE_FILE" || "$ACTIVE_FILE" == "${STATE_DIR%/}/"* ]]; then
+    err "ACTIVE_FILE must be set and outside STATE_DIR"
+    exit 1
+fi
+
 ##############################################################################
 # Uplinks
 ##############################################################################
 
 # Ranked uplinks, refreshed every round: parallel arrays, best first.
 U_IF=()
+U_NAME=()
 U_TABLE=()
 U_PREF=()
 
@@ -180,46 +193,82 @@ state_get() {
     done < "$STATE_DIR/$1"
 }
 
+# wanted <iface> <name> -> 0 if UPLINKS is empty or lists either of them
+wanted() {
+    local u
+    (( ${#UPLINKS[@]} )) || return 0
+    for u in "${UPLINKS[@]}"; do
+        [[ "$u" == "$1" || "$u" == "$2" ]] && return 0
+    done
+    return 1
+}
+
 load_uplinks() {
-    local -a names lines=()
-    local ifn table pref line seen_tables=" "
+    local -a lines=()
+    local f ifn name table pref seen_tables=" " seen_names=" " u found
 
-    if (( ${#UPLINKS[@]} )); then
-        names=("${UPLINKS[@]}")
-    else
-        names=()
-        for line in "$STATE_DIR"/*; do
-            [[ -f "$line" && "$line" != *.tmp ]] && names+=("${line##*/}")
-        done
-    fi
-
-    for ifn in "${names[@]}"; do
+    for f in "$STATE_DIR"/*; do
+        [[ -f "$f" && "$f" != *.tmp ]] || continue
+        ifn="${f##*/}"
+        name=$(state_get "$ifn" NAME)
+        name="${name:-$ifn}"
+        wanted "$ifn" "$name" || continue
         table=$(state_get "$ifn" TABLE)
         pref=$(state_get "$ifn" PREF)
         if ! [[ "$table" =~ ^[0-9]+$ && "$pref" =~ ^[0-9]+$ ]]; then
-            once "state:$ifn" warn "uplink $ifn: no valid TABLE/PREF in $STATE_DIR/$ifn, ignored for now"
+            once "state:$ifn" warn "uplink $ifn: no valid TABLE/PREF in $f, ignored for now"
             continue
         fi
-        once "state:$ifn" info ""
-        lines+=("$pref $table $ifn")
+        if ! [[ "$name" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+            once "state:$ifn" warn "uplink $ifn: invalid NAME '$name' in $f, using '$ifn'"
+            name="$ifn"
+        else
+            once "state:$ifn" info ""
+        fi
+        lines+=("$pref $table $ifn $name")
     done
 
-    U_IF=(); U_TABLE=(); U_PREF=()
-    while read -r pref table ifn; do
+    for u in "${UPLINKS[@]}"; do
+        found=0
+        for f in "${lines[@]}"; do
+            read -r _ _ ifn name <<< "$f"
+            [[ "$u" == "$ifn" || "$u" == "$name" ]] && { found=1; break; }
+        done
+        (( found )) && once "missing:$u" info "" ||
+            once "missing:$u" warn "uplink $u from UPLINKS has no state in $STATE_DIR yet"
+    done
+
+    U_IF=(); U_NAME=(); U_TABLE=(); U_PREF=()
+    while read -r pref table ifn name; do
         [[ -n "$ifn" ]] || continue
         if [[ "$seen_tables" == *" $table "* ]]; then
-            once "dup:$ifn" err "uplink $ifn: table $table already used by another uplink, ignored"
+            once "dup:$ifn" err "uplink $name ($ifn): table $table already used by another uplink, ignored"
             continue
         fi
+        if [[ "$seen_names" == *" $name "* ]]; then
+            once "dup:$ifn" err "uplink $ifn: name $name already used by another uplink, ignored"
+            continue
+        fi
+        once "dup:$ifn" info ""
         seen_tables+="$table "
-        U_IF+=("$ifn"); U_TABLE+=("$table"); U_PREF+=("$pref")
-    done < <(printf '%s\n' "${lines[@]}" | sort -n -k1,1)
+        seen_names+="$name "
+        U_IF+=("$ifn"); U_NAME+=("$name"); U_TABLE+=("$table"); U_PREF+=("$pref")
+    done < <(printf '%s\n' "${lines[@]}" | sort -s -n -k1,1)
 
     local desc="" i
     for i in "${!U_IF[@]}"; do
-        desc+="${desc:+, }${U_IF[i]} (pref ${U_PREF[i]}, table ${U_TABLE[i]})"
+        desc+="${desc:+, }${U_NAME[i]} (${U_IF[i]}, pref ${U_PREF[i]}, table ${U_TABLE[i]})"
     done
     once uplinks info "uplinks by rank: ${desc:-none}"
+}
+
+# Name of the uplink on <iface>, the interface name if it is not known.
+name_of() {
+    local i
+    for i in "${!U_IF[@]}"; do
+        [[ "${U_IF[i]}" == "$1" ]] && { echo "${U_NAME[i]}"; return 0; }
+    done
+    echo "$1"
 }
 
 # Index of <iface> in the ranked list, empty if not present.
@@ -271,7 +320,23 @@ table_route() {
 describe_uplink() {
     local i="$1" r
     r=$(table_route "${U_TABLE[i]}")
-    echo "${U_IF[i]}: table ${U_TABLE[i]}, ${r:-no route}"
+    echo "${U_NAME[i]} (${U_IF[i]}, table ${U_TABLE[i]}, ${r:-no route})"
+}
+
+# Publish the active uplink's name in ACTIVE_FILE when it changes.
+write_active() {
+    local name="" have=""
+    [[ -n "$ACTIVE" ]] && name=$(name_of "$ACTIVE")
+    [[ -r "$ACTIVE_FILE" ]] && read -r have < "$ACTIVE_FILE"
+    [[ "$have" == "$name" && -e "$ACTIVE_FILE" ]] && return 0
+    if (( DRY_RUN )); then
+        info "[dry-run] write '$name' to $ACTIVE_FILE"
+        return 0
+    fi
+    mkdir -p "$(dirname "$ACTIVE_FILE")" &&
+        printf '%s\n' "$name" > "$ACTIVE_FILE.tmp" &&
+        mv -f "$ACTIVE_FILE.tmp" "$ACTIVE_FILE" ||
+        err "failed to write $ACTIVE_FILE"
 }
 
 # Rules at <pref>, without the "<pref>:" prefix, one per line.
@@ -330,12 +395,12 @@ check_base_rules() {
     elif [[ -z "$(rules_at 1000)" ]]; then
         msg="no 'lookup main suppress_prefixlength 0' rule at pref 1000"
     elif (( U_PREF[0] <= OVERRIDE_PREF )); then
-        msg="uplink ${U_IF[0]} pref ${U_PREF[0]} is not above OVERRIDE_PREF $OVERRIDE_PREF, failover would have no effect"
+        msg="uplink ${U_NAME[0]} pref ${U_PREF[0]} is not above OVERRIDE_PREF $OVERRIDE_PREF, failover would have no effect"
     else
         for i in "${!U_IF[@]}"; do
             have=$(rules_at "${U_PREF[i]}")
             if [[ "$have" != "from all lookup ${U_TABLE[i]}" ]]; then
-                msg="uplink ${U_IF[i]}: expected 'lookup ${U_TABLE[i]}' at pref ${U_PREF[i]}, found '${have:-nothing}'"
+                msg="uplink ${U_NAME[i]}: expected 'lookup ${U_TABLE[i]}' at pref ${U_PREF[i]}, found '${have:-nothing}'"
                 break
             fi
         done
@@ -408,19 +473,21 @@ check_uplink() {
 }
 
 switch_to() {
-    local idx="$1" ifn="${U_IF[$1]}" prev="$ACTIVE" role
+    local idx="$1" ifn="${U_IF[$1]}" prev="$ACTIVE" prev_name role
+    prev_name=$(name_of "$prev")
     ACTIVE="$ifn"
     apply_override || { ACTIVE="$prev"; return 1; }
+    write_active
 
     LAST_SWITCH=$(date +%s)
     FAILS=(); OKS=()
 
     flush_conntrack
     (( idx == 0 )) && role=main || role=backup
-    info "switched from ${prev:-none} to $role uplink $(describe_uplink "$idx")"
+    info "switched from ${prev_name:-none} to $role uplink $(describe_uplink "$idx")"
 
     if [[ -n "$ON_SWITCH" ]]; then
-        run "$ON_SWITCH" "$role" "$ifn" ||
+        run "$ON_SWITCH" "$role" "$ifn" "${U_NAME[idx]}" ||
             warn "ON_SWITCH handler exited non-zero"
     fi
     return 0
@@ -444,7 +511,7 @@ step() {
 
     active_idx=$(uplink_index "$ACTIVE")
     if [[ -z "$active_idx" ]]; then
-        info "active uplink ${ACTIVE:-none} is gone, starting over from ${U_IF[0]}"
+        info "active uplink ${ACTIVE:-none} is gone, starting over from ${U_NAME[0]}"
         ACTIVE="${U_IF[0]}"
         active_idx=0
         FAILS=(); OKS=()
@@ -454,7 +521,7 @@ step() {
     # healthy for OK_THRESHOLD checks in a row.
     for (( i = 0; i < active_idx; i++ )); do
         if check_uplink "$i"; then
-            info "uplink ${U_IF[i]} answers (${OKS[${U_IF[i]}]}/$OK_THRESHOLD)"
+            info "uplink ${U_NAME[i]} answers (${OKS[${U_IF[i]}]}/$OK_THRESHOLD)"
         fi
     done
     for (( i = 0; i < active_idx; i++ )); do
@@ -468,7 +535,7 @@ step() {
     if check_uplink "$active_idx"; then
         return 0
     fi
-    warn "uplink $ACTIVE check failed (${FAILS[$ACTIVE]}/$FAIL_THRESHOLD)"
+    warn "uplink ${U_NAME[active_idx]} check failed (${FAILS[$ACTIVE]}/$FAIL_THRESHOLD)"
     (( ${FAILS[$ACTIVE]} >= FAIL_THRESHOLD )) && switch_allowed || return 0
 
     for (( i = active_idx + 1; i < n; i++ )); do
@@ -476,9 +543,9 @@ step() {
             switch_to "$i"
             return 0
         fi
-        warn "uplink ${U_IF[i]} is unreachable too"
+        warn "uplink ${U_NAME[i]} is unreachable too"
     done
-    warn "no working uplink below $ACTIVE, staying on it"
+    warn "no working uplink below ${U_NAME[active_idx]}, staying on it"
 }
 
 ##############################################################################
@@ -486,7 +553,7 @@ step() {
 ##############################################################################
 
 cleanup() {
-    info "stopping on uplink ${ACTIVE:-none}, failover rule left in place"
+    info "stopping on uplink $(name_of "${ACTIVE:-none}"), failover rule left in place"
     exit 0
 }
 trap cleanup INT TERM
@@ -501,16 +568,19 @@ elif (( ${#U_IF[@]} )); then
     ACTIVE="${U_IF[0]}"
 fi
 apply_override
+write_active
 check_base_rules
 
-info "started: active=${ACTIVE:-none}, probes=${PROBE_HOSTS[*]}, hold-down=${MIN_SWITCH_INTERVAL}s"
+info "started: active=$(name_of "${ACTIVE:-none}"), probes=${PROBE_HOSTS[*]}, hold-down=${MIN_SWITCH_INTERVAL}s"
 
 while :; do
     load_uplinks
     step
-    # Re-assert the failover rule in case it was changed behind our back,
-    # and report missing base rules (e.g. after 'ip rule flush').
+    # Re-assert the failover rule and the active file in case they were
+    # changed behind our back, and report missing base rules (e.g. after
+    # 'ip rule flush').
     apply_override
+    write_active
     check_base_rules
 
     (( RUN_ONCE )) && break

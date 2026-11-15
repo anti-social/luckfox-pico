@@ -1,0 +1,61 @@
+#!/bin/sh
+# Same as the stock udhcpc script, but never install a default route:
+# uplink-failover.sh manages it in its own routing tables.
+#
+# The gateway learned from DHCP is saved to
+# /var/run/network/<interface>-default-route (one IPv4 address) for
+# uplink-failover.sh to use, and removed when the lease is lost.
+#
+# Use from /etc/network/interfaces:
+#   iface eth0.3 inet dhcp
+#       script /etc/udhcpc/no-default-route.script
+
+ROUTE_DIR="/var/run/network"
+ROUTE_FILE="$ROUTE_DIR/${interface}-default-route"
+
+save_gw() {
+	mkdir -p "$ROUTE_DIR"
+	printf '%s\n' "$1" > "$ROUTE_FILE.tmp" && mv -f "$ROUTE_FILE.tmp" "$ROUTE_FILE"
+}
+
+case "$1" in
+	bound|renew)
+		gw=""
+		if [ -n "$staticroutes" ]; then
+			# RFC 3442: with classless static routes the router option is
+			# ignored and the default route, if any, is 0.0.0.0/0 in there.
+			# Take it out so the stock script does not install it.
+			set -- "$1" $staticroutes
+			action="$1"; shift
+			kept=""
+			while [ -n "$1" ] && [ -n "$2" ]; do
+				if [ "$1" = "0.0.0.0/0" ]; then
+					[ -n "$gw" ] || gw="$2"
+				else
+					kept="$kept $1 $2"
+				fi
+				shift 2
+			done
+			staticroutes="${kept# }"
+			set -- "$action"
+		elif [ -n "$router" ]; then
+			set -- "$1" $router
+			gw="$2"
+			set -- "$1"
+		fi
+
+		if [ -n "$gw" ]; then
+			save_gw "$gw"
+		else
+			rm -f "$ROUTE_FILE"
+		fi
+		;;
+	deconfig|leasefail|nak)
+		rm -f "$ROUTE_FILE"
+		;;
+esac
+
+# Never install a default route.
+unset router
+export staticroutes
+exec /usr/share/udhcpc/default.script "$@"

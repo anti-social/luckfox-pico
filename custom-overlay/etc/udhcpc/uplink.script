@@ -19,10 +19,11 @@
 #   1000            lookup main suppress_prefixlength 0  (all but default routes)
 #   <uplink-pref>   lookup <uplink-table>
 #
-# The uplink with the lowest preference that holds a lease carries the
-# default traffic; when it loses its lease its table is emptied and the next
-# one takes over. uplink-failover.sh adds a rule between these (pref 1010 by
-# default) to prefer the backup when the main uplink is up but not working.
+# Any number of uplinks can be configured this way. The one with the lowest
+# preference that holds a lease carries the default traffic; when it loses
+# its lease its table is emptied and the next one takes over.
+# uplink-failover.sh adds a rule above them (pref 1010 by default) to pick
+# another uplink when the preferred one has a lease but does not work.
 #
 # The uplink's state is published in /var/run/uplink/<interface> for
 # uplink-failover.sh, as KEY=value lines:

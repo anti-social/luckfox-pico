@@ -1,26 +1,34 @@
 #!/usr/bin/env bash
 #
-# uplink-failover.sh — prefer the reserve uplink while the main one is up but
-# not reaching the Internet, based on ICMP reachability of probe hosts.
+# uplink-failover.sh — move default traffic off an uplink that is up but not
+# reaching the Internet, onto the next working one, based on ICMP probes.
 #
 # How it works:
 #   * /etc/udhcpc/uplink.script puts each uplink's DHCP default route into its
 #     own routing table and installs the base rules:
 #       1000             lookup main suppress_prefixlength 0
-#       <main pref>      lookup <main table>       (e.g. 1020 -> 101)
-#       <backup pref>    lookup <backup table>     (e.g. 1030 -> 102)
-#     That alone fails over when the main uplink loses its lease. It also
-#     publishes each uplink's table and gateway in STATE_DIR/<iface>, which is
-#     where this script learns the tables from.
-#   * This script covers a main uplink that has a lease but no connectivity:
-#     failover adds "pref OVERRIDE_PREF lookup <backup table>", which sits above
-#     the main uplink's rule; failback removes it. Each is one atomic change,
-#     and no route is ever added or deleted here.
+#       <uplink-pref>    lookup <uplink-table>     (one per uplink)
+#     The uplink with the lowest preference that has a route carries the
+#     traffic, so a lost lease already falls through to the next uplink.
+#   * Each uplink is described by STATE_DIR/<iface> (written by uplink.script;
+#     a static or PPP uplink can write it from a post-up hook):
+#       TABLE=<routing table>
+#       PREF=<rule preference, lower = preferred>
+#       GATEWAY=<gateway, empty without a lease>
+#     Uplinks are ranked by PREF; the first one is the main uplink.
+#   * This script covers an uplink that has a route but no connectivity: it
+#     adds "pref OVERRIDE_PREF lookup <table>" for the best working uplink,
+#     which sits above all uplink rules, and removes it again once the main
+#     uplink works. Each switch is one atomic rule change; no route is ever
+#     added or deleted here.
 #   * Probes are sent with 'ping -I <iface>' (SO_BINDTODEVICE). The kernel then
 #     skips routes via any other interface during lookup, so each probe leaves
 #     through the link being tested, whichever uplink is currently preferred.
-#   * The main link must fail FAIL_THRESHOLD checks in a row before failover,
-#     and succeed OK_THRESHOLD checks in a row before failback.
+#     Every round probes the active uplink and all better-ranked ones; worse
+#     ones are probed only when looking for a failover target.
+#   * The active uplink must fail FAIL_THRESHOLD checks in a row before
+#     failover; a better-ranked one must succeed OK_THRESHOLD checks in a row
+#     before failback to it.
 #   * Any switch is additionally rate-limited by MIN_SWITCH_INTERVAL, so no
 #     more than one route change per that many seconds.
 #
@@ -37,20 +45,15 @@ set -uo pipefail
 # Configuration — override in the config file, not here.
 ##############################################################################
 
-# Uplink interfaces.
-MAIN_IF="eth0"
-BACKUP_IF="eth1"
+# Uplink interfaces to manage. Empty = every uplink that has a state file.
+# Their order does not matter: uplinks are ranked by PREF.
+UPLINKS=()
 
 # Where /etc/udhcpc/uplink.script publishes each uplink's TABLE/PREF/GATEWAY.
 STATE_DIR="/var/run/uplink"
 
-# Routing tables, only needed for uplinks not managed by uplink.script
-# (empty = read TABLE from STATE_DIR/<iface>).
-MAIN_TABLE=""
-BACKUP_TABLE=""
-
-# Preference of the failover rule. Must be lower (higher priority) than the
-# main uplink's uplink-pref and higher than 1000.
+# Preference of the failover rule. Must be higher than 1000 and lower (higher
+# priority) than every uplink-pref.
 OVERRIDE_PREF=1010
 
 # Probe targets (IP addresses, not names — DNS may itself be broken).
@@ -73,16 +76,16 @@ OK_THRESHOLD=3        # consecutive good checks before failing back
 # Never switch more often than this (seconds). This is the flap damper.
 MIN_SWITCH_INTERVAL=60
 
-# Only fail over if the reserve link itself answers the probes.
-# 0 = fail over blindly (useful if the reserve blocks ICMP).
+# Only fail over to an uplink that answers the probes itself.
+# 0 = fail over blindly to the next uplink (if the backups block ICMP).
 REQUIRE_BACKUP_HEALTHY=1
 
 # Drop conntrack entries after a switch so existing NAT sessions are not
 # pinned to the dead uplink. Silently skipped if conntrack(8) is absent.
 FLUSH_CONNTRACK=1
 
-# Optional command run after every switch. Receives the new state as $1
-# ("backup" after failover, "main" after failback) and the interface as $2.
+# Optional command run after every switch. Receives "main" (the best-ranked
+# uplink became active) or "backup" as $1 and the active interface as $2.
 ON_SWITCH=""
 
 CONFIG_FILE="/etc/uplink-failover.conf"
@@ -101,7 +104,7 @@ while [[ $# -gt 0 ]]; do
         --once)       RUN_ONCE=1; shift ;;
         --dry-run)    DRY_RUN=1; shift ;;
         -v|--verbose) VERBOSE=1; shift ;;
-        -h|--help)    sed -n '2,32p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,41p' "$0"; exit 0 ;;
         *)            echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -126,6 +129,16 @@ warn()  { log warning "$@"; }
 err()   { log err "$@"; }
 debug() { (( VERBOSE )) && log debug "$@"; return 0; }
 
+# Log <message> only when it differs from the last one logged under <key>.
+declare -A ONCE_LAST=()
+once() {
+    local key="$1" level="$2" msg="$3"
+    [[ "${ONCE_LAST[$key]-}" == "$msg" ]] && return 0
+    ONCE_LAST[$key]="$msg"
+    [[ -n "$msg" ]] && "$level" "$msg"
+    return 0
+}
+
 ##############################################################################
 # Sanity checks
 ##############################################################################
@@ -139,26 +152,24 @@ if [[ $EUID -ne 0 && $DRY_RUN -eq 0 ]]; then
     exit 1
 fi
 
-if [[ -z "$MAIN_IF" || -z "$BACKUP_IF" || "$MAIN_IF" == "$BACKUP_IF" ]]; then
-    err "MAIN_IF and BACKUP_IF must be set and differ"
-    exit 1
-fi
-
 if [[ ${#PROBE_HOSTS[@]} -eq 0 ]]; then
     err "PROBE_HOSTS is empty"
     exit 1
 fi
 
-if ! [[ "$MAIN_TABLE" =~ ^[0-9]*$ && "$BACKUP_TABLE" =~ ^[0-9]*$ &&
-        "$OVERRIDE_PREF" =~ ^[0-9]+$ ]] ||
-   (( OVERRIDE_PREF <= 1000 || OVERRIDE_PREF >= 32766 )); then
-    err "MAIN_TABLE/BACKUP_TABLE must be empty or numbers, and 1000 < OVERRIDE_PREF < 32766"
+if ! [[ "$OVERRIDE_PREF" =~ ^[0-9]+$ ]] || (( OVERRIDE_PREF <= 1000 || OVERRIDE_PREF >= 32766 )); then
+    err "OVERRIDE_PREF must be a number, 1000 < OVERRIDE_PREF < 32766"
     exit 1
 fi
 
 ##############################################################################
-# Uplink state
+# Uplinks
 ##############################################################################
+
+# Ranked uplinks, refreshed every round: parallel arrays, best first.
+U_IF=()
+U_TABLE=()
+U_PREF=()
 
 # state_get <iface> <KEY> -> value from STATE_DIR/<iface>, empty if missing.
 state_get() {
@@ -169,24 +180,62 @@ state_get() {
     done < "$STATE_DIR/$1"
 }
 
-# Tables currently in use, refreshed every round.
-M_TABLE=""
-B_TABLE=""
+load_uplinks() {
+    local -a names lines=()
+    local ifn table pref line seen_tables=" "
 
-refresh_tables() {
-    local m b
-    m=${MAIN_TABLE:-$(state_get "$MAIN_IF" TABLE)}
-    b=${BACKUP_TABLE:-$(state_get "$BACKUP_IF" TABLE)}
-    [[ "$m" =~ ^[0-9]+$ ]] || m=""
-    [[ "$b" =~ ^[0-9]+$ ]] || b=""
-    if [[ -n "$m" && "$m" == "$b" ]]; then
-        err "$MAIN_IF and $BACKUP_IF both use table $m"
-        b=""
+    if (( ${#UPLINKS[@]} )); then
+        names=("${UPLINKS[@]}")
+    else
+        names=()
+        for line in "$STATE_DIR"/*; do
+            [[ -f "$line" && "$line" != *.tmp ]] && names+=("${line##*/}")
+        done
     fi
-    [[ "$m" != "$M_TABLE" ]] && info "main uplink $MAIN_IF: table ${m:-unknown}"
-    [[ "$b" != "$B_TABLE" ]] && info "reserve uplink $BACKUP_IF: table ${b:-unknown}"
-    M_TABLE="$m"
-    B_TABLE="$b"
+
+    for ifn in "${names[@]}"; do
+        table=$(state_get "$ifn" TABLE)
+        pref=$(state_get "$ifn" PREF)
+        if ! [[ "$table" =~ ^[0-9]+$ && "$pref" =~ ^[0-9]+$ ]]; then
+            once "state:$ifn" warn "uplink $ifn: no valid TABLE/PREF in $STATE_DIR/$ifn, ignored for now"
+            continue
+        fi
+        once "state:$ifn" info ""
+        lines+=("$pref $table $ifn")
+    done
+
+    U_IF=(); U_TABLE=(); U_PREF=()
+    while read -r pref table ifn; do
+        [[ -n "$ifn" ]] || continue
+        if [[ "$seen_tables" == *" $table "* ]]; then
+            once "dup:$ifn" err "uplink $ifn: table $table already used by another uplink, ignored"
+            continue
+        fi
+        seen_tables+="$table "
+        U_IF+=("$ifn"); U_TABLE+=("$table"); U_PREF+=("$pref")
+    done < <(printf '%s\n' "${lines[@]}" | sort -n -k1,1)
+
+    local desc="" i
+    for i in "${!U_IF[@]}"; do
+        desc+="${desc:+, }${U_IF[i]} (pref ${U_PREF[i]}, table ${U_TABLE[i]})"
+    done
+    once uplinks info "uplinks by rank: ${desc:-none}"
+}
+
+# Index of <iface> in the ranked list, empty if not present.
+uplink_index() {
+    local i
+    for i in "${!U_IF[@]}"; do
+        [[ "${U_IF[i]}" == "$1" ]] && { echo "$i"; return 0; }
+    done
+}
+
+# Index of the uplink using <table>, empty if none.
+table_index() {
+    local i
+    for i in "${!U_TABLE[@]}"; do
+        [[ "${U_TABLE[i]}" == "$1" ]] && { echo "$i"; return 0; }
+    done
 }
 
 ##############################################################################
@@ -220,10 +269,9 @@ table_route() {
 }
 
 describe_uplink() {
-    local table="$1" r
-    [[ -n "$table" ]] || { echo "table unknown"; return; }
-    r=$(table_route "$table")
-    echo "table $table, ${r:-no route}"
+    local i="$1" r
+    r=$(table_route "${U_TABLE[i]}")
+    echo "${U_IF[i]}: table ${U_TABLE[i]}, ${r:-no route}"
 }
 
 # Rules at <pref>, without the "<pref>:" prefix, one per line.
@@ -231,75 +279,71 @@ rules_at() {
     ip -4 rule show | awk -v p="$1:" '$1 == p {$1 = ""; sub(/^ +/, ""); sub(/ +$/, ""); print}'
 }
 
-# Preference of the base rule looking up <table> (not the failover rule),
-# empty if there is none.
-table_pref() {
-    [[ -n "$1" ]] || return 0
-    ip -4 rule show | awk -v t="$1" -v skip="$OVERRIDE_PREF:" '
-        $1 != skip { for (i = 2; i < NF; i++) if ($i == "lookup" && $(i + 1) == t) { sub(/:$/, "", $1); print $1; exit } }'
+# Table looked up by the failover rule, empty if there is none.
+override_table() {
+    rules_at "$OVERRIDE_PREF" | awk '{ for (i = 1; i < NF; i++) if ($i == "lookup") { print $(i + 1); exit } }'
 }
 
-# Add or remove the failover rule for <state> ("main" or "backup").
-apply_state_rule() {
-    local out have
+# Make the failover rule match ACTIVE: absent for the best-ranked uplink,
+# "lookup <table>" for any other.
+apply_override() {
+    local idx out have want=""
+    idx=$(uplink_index "$ACTIVE")
+    if [[ -z "$idx" ]]; then
+        # Active uplink vanished from the list: leave routing alone until
+        # the main loop picks another one.
+        return 0
+    fi
+    (( idx > 0 )) && want="from all lookup ${U_TABLE[idx]}"
     have=$(rules_at "$OVERRIDE_PREF")
-    if [[ "$1" == "backup" ]]; then
-        if [[ -z "$B_TABLE" ]]; then
-            # Keep whatever rule is there until the reserve table is known.
-            [[ -n "$have" ]] && return 0
-            err "reserve uplink table unknown, cannot fail over"
-            return 1
-        fi
-        [[ "$have" == "from all lookup $B_TABLE" ]] && return 0
-        if (( ! DRY_RUN )); then
-            while ip -4 rule del pref "$OVERRIDE_PREF" 2>/dev/null; do :; done
-        fi
-        out=$(run ip -4 rule add pref "$OVERRIDE_PREF" lookup "$B_TABLE" 2>&1) || {
-            err "failed to add rule pref $OVERRIDE_PREF lookup $B_TABLE: $out"
+    [[ "$have" == "$want" ]] && return 0
+
+    if (( DRY_RUN )); then
+        [[ -n "$have" ]] && info "[dry-run] ip -4 rule del pref $OVERRIDE_PREF"
+        [[ -n "$want" ]] && info "[dry-run] ip -4 rule add pref $OVERRIDE_PREF lookup ${U_TABLE[idx]}"
+        return 0
+    fi
+    if [[ -n "$want" ]]; then
+        # Add the new rule before removing the old one, so there is no
+        # window without an override.
+        out=$(ip -4 rule add pref "$OVERRIDE_PREF" lookup "${U_TABLE[idx]}" 2>&1) || {
+            err "failed to add rule pref $OVERRIDE_PREF lookup ${U_TABLE[idx]}: $out"
             return 1
         }
-    else
-        [[ -z "$have" ]] && return 0
-        if (( DRY_RUN )); then
-            info "[dry-run] ip -4 rule del pref $OVERRIDE_PREF"
-            return 0
-        fi
-        while [[ -n "$(rules_at "$OVERRIDE_PREF")" ]]; do
-            out=$(ip -4 rule del pref "$OVERRIDE_PREF" 2>&1) || {
-                err "failed to delete rule pref $OVERRIDE_PREF: $out"
-                return 1
-            }
-        done
     fi
+    while [[ "$(rules_at "$OVERRIDE_PREF")" != "$want" ]]; do
+        # 'ip rule del pref N' removes the first rule at N; the newest one
+        # added sits after the old ones, so stale rules go first.
+        out=$(ip -4 rule del pref "$OVERRIDE_PREF" 2>&1) || {
+            err "failed to delete rule pref $OVERRIDE_PREF: $out"
+            return 1
+        }
+    done
     return 0
 }
 
-# Warn (once per change) when the udhcpc script's rules do not look right.
-CHECK_LAST=""
+# Warn (once per change) when the base rules do not look right.
 check_base_rules() {
-    local main_pref backup_pref msg=""
-    main_pref=$(table_pref "$M_TABLE")
-    backup_pref=$(table_pref "$B_TABLE")
-
-    if [[ -z "$M_TABLE" ]]; then
-        msg="routing table of main uplink $MAIN_IF unknown (no $STATE_DIR/$MAIN_IF)"
-    elif [[ -z "$B_TABLE" ]]; then
-        msg="routing table of reserve uplink $BACKUP_IF unknown (no $STATE_DIR/$BACKUP_IF)"
+    local i msg="" have
+    if (( ${#U_IF[@]} == 0 )); then
+        msg="no uplinks with state in $STATE_DIR"
     elif [[ -z "$(rules_at 1000)" ]]; then
         msg="no 'lookup main suppress_prefixlength 0' rule at pref 1000"
-    elif [[ -z "$main_pref" ]]; then
-        msg="no rule for main uplink table $M_TABLE"
-    elif [[ -z "$backup_pref" ]]; then
-        msg="no rule for reserve uplink table $B_TABLE"
-    elif (( main_pref <= OVERRIDE_PREF )); then
-        msg="main uplink rule pref $main_pref is not above OVERRIDE_PREF $OVERRIDE_PREF, failover would have no effect"
-    fi
-    [[ "$msg" == "$CHECK_LAST" ]] && return 0
-    CHECK_LAST="$msg"
-    if [[ -n "$msg" ]]; then
-        warn "$msg; are the uplinks configured with /etc/udhcpc/uplink.script?"
+    elif (( U_PREF[0] <= OVERRIDE_PREF )); then
+        msg="uplink ${U_IF[0]} pref ${U_PREF[0]} is not above OVERRIDE_PREF $OVERRIDE_PREF, failover would have no effect"
     else
-        info "base rules ok: main table $M_TABLE at pref $main_pref, reserve table $B_TABLE at pref $backup_pref"
+        for i in "${!U_IF[@]}"; do
+            have=$(rules_at "${U_PREF[i]}")
+            if [[ "$have" != "from all lookup ${U_TABLE[i]}" ]]; then
+                msg="uplink ${U_IF[i]}: expected 'lookup ${U_TABLE[i]}' at pref ${U_PREF[i]}, found '${have:-nothing}'"
+                break
+            fi
+        done
+    fi
+    if [[ -n "$msg" ]]; then
+        once base warn "$msg; are the uplinks configured with /etc/udhcpc/uplink.script?"
+    else
+        once base info "base rules ok"
     fi
 }
 
@@ -313,13 +357,13 @@ flush_conntrack() {
 # Health check
 ##############################################################################
 
-# probe_link <iface> <table> -> 0 if the link reaches the probe hosts
-probe_link() {
-    local ifn="$1" table="$2" host ok=0 bad=0
+# probe_uplink <index> -> 0 if the uplink reaches the probe hosts
+probe_uplink() {
+    local ifn="${U_IF[$1]}" table="${U_TABLE[$1]}" host ok=0 bad=0
 
     link_is_up "$ifn" || { debug "$ifn is down (operstate)"; return 1; }
     # Without a route the kernel would treat every probe host as on-link.
-    [[ -n "$(table_route "$table")" ]] || { debug "$ifn: no default route (${table:-table unknown})"; return 1; }
+    [[ -n "$(table_route "$table")" ]] || { debug "$ifn: no route in table $table"; return 1; }
 
     for host in "${PROBE_HOSTS[@]}"; do
         if ping -n -q -I "$ifn" \
@@ -345,31 +389,38 @@ probe_link() {
 # Switching
 ##############################################################################
 
-STATE=""            # "main" or "backup"
+ACTIVE=""               # interface currently carrying default traffic
 LAST_SWITCH=0
-FAIL_COUNT=0
-OK_COUNT=0
+declare -A FAILS=()     # consecutive failed checks, per interface
+declare -A OKS=()       # consecutive good checks, per interface
+
+# Probe uplink <index> and update its counters; returns the probe result.
+check_uplink() {
+    local ifn="${U_IF[$1]}"
+    if probe_uplink "$1"; then
+        FAILS[$ifn]=0
+        OKS[$ifn]=$(( ${OKS[$ifn]:-0} + 1 ))
+        return 0
+    fi
+    OKS[$ifn]=0
+    FAILS[$ifn]=$(( ${FAILS[$ifn]:-0} + 1 ))
+    return 1
+}
 
 switch_to() {
-    local target="$1" ifn table
-    if [[ "$target" == "main" ]]; then
-        ifn="$MAIN_IF"; table="$M_TABLE"
-    else
-        ifn="$BACKUP_IF"; table="$B_TABLE"
-    fi
+    local idx="$1" ifn="${U_IF[$1]}" prev="$ACTIVE" role
+    ACTIVE="$ifn"
+    apply_override || { ACTIVE="$prev"; return 1; }
 
-    apply_state_rule "$target" || return 1
-
-    STATE="$target"
     LAST_SWITCH=$(date +%s)
-    FAIL_COUNT=0
-    OK_COUNT=0
+    FAILS=(); OKS=()
 
     flush_conntrack
-    info "switched to ${target} uplink $ifn ($(describe_uplink "$table"))"
+    (( idx == 0 )) && role=main || role=backup
+    info "switched from ${prev:-none} to $role uplink $(describe_uplink "$idx")"
 
     if [[ -n "$ON_SWITCH" ]]; then
-        run "$ON_SWITCH" "$target" "$ifn" ||
+        run "$ON_SWITCH" "$role" "$ifn" ||
             warn "ON_SWITCH handler exited non-zero"
     fi
     return 0
@@ -386,69 +437,80 @@ switch_allowed() {
     return 0
 }
 
+# One round of checks and, if needed, a switch.
+step() {
+    local active_idx i n=${#U_IF[@]}
+    (( n )) || return 0
+
+    active_idx=$(uplink_index "$ACTIVE")
+    if [[ -z "$active_idx" ]]; then
+        info "active uplink ${ACTIVE:-none} is gone, starting over from ${U_IF[0]}"
+        ACTIVE="${U_IF[0]}"
+        active_idx=0
+        FAILS=(); OKS=()
+    fi
+
+    # Failback: the best-ranked uplink above the active one that has been
+    # healthy for OK_THRESHOLD checks in a row.
+    for (( i = 0; i < active_idx; i++ )); do
+        if check_uplink "$i"; then
+            info "uplink ${U_IF[i]} answers (${OKS[${U_IF[i]}]}/$OK_THRESHOLD)"
+        fi
+    done
+    for (( i = 0; i < active_idx; i++ )); do
+        if (( ${OKS[${U_IF[i]}]:-0} >= OK_THRESHOLD )) && switch_allowed; then
+            switch_to "$i"
+            return 0
+        fi
+    done
+
+    # Failover: the active uplink failed FAIL_THRESHOLD checks in a row.
+    if check_uplink "$active_idx"; then
+        return 0
+    fi
+    warn "uplink $ACTIVE check failed (${FAILS[$ACTIVE]}/$FAIL_THRESHOLD)"
+    (( ${FAILS[$ACTIVE]} >= FAIL_THRESHOLD )) && switch_allowed || return 0
+
+    for (( i = active_idx + 1; i < n; i++ )); do
+        if (( ! REQUIRE_BACKUP_HEALTHY )) || probe_uplink "$i"; then
+            switch_to "$i"
+            return 0
+        fi
+        warn "uplink ${U_IF[i]} is unreachable too"
+    done
+    warn "no working uplink below $ACTIVE, staying on it"
+}
+
 ##############################################################################
 # Main loop
 ##############################################################################
 
 cleanup() {
-    info "stopping on ${STATE:-unknown} uplink, failover rule left in place"
+    info "stopping on uplink ${ACTIVE:-none}, failover rule left in place"
     exit 0
 }
 trap cleanup INT TERM
 
-refresh_tables
+load_uplinks
 
-# Resume the state left by a previous run; otherwise start on main.
-if [[ -n "$(rules_at "$OVERRIDE_PREF")" ]]; then
-    STATE="backup"
-else
-    STATE="main"
+# Resume the uplink chosen by a previous run; otherwise start on the best.
+idx=$(table_index "$(override_table)")
+if [[ -n "$idx" ]]; then
+    ACTIVE="${U_IF[idx]}"
+elif (( ${#U_IF[@]} )); then
+    ACTIVE="${U_IF[0]}"
 fi
-apply_state_rule "$STATE"
+apply_override
 check_base_rules
 
-info "started: main=$MAIN_IF ($(describe_uplink "$M_TABLE")), reserve=$BACKUP_IF ($(describe_uplink "$B_TABLE")), current=$STATE, probes=${PROBE_HOSTS[*]}, hold-down=${MIN_SWITCH_INTERVAL}s"
+info "started: active=${ACTIVE:-none}, probes=${PROBE_HOSTS[*]}, hold-down=${MIN_SWITCH_INTERVAL}s"
 
 while :; do
-    refresh_tables
-
-    if probe_link "$MAIN_IF" "$M_TABLE"; then
-        main_up=1
-    else
-        main_up=0
-    fi
-
-    if [[ "$STATE" == "main" ]]; then
-        if (( main_up )); then
-            FAIL_COUNT=0
-        else
-            FAIL_COUNT=$((FAIL_COUNT + 1))
-            warn "main uplink check failed ($FAIL_COUNT/$FAIL_THRESHOLD)"
-        fi
-
-        if (( FAIL_COUNT >= FAIL_THRESHOLD )) && switch_allowed; then
-            if (( REQUIRE_BACKUP_HEALTHY )) && ! probe_link "$BACKUP_IF" "$B_TABLE"; then
-                warn "reserve uplink is also unreachable, staying on main"
-            else
-                switch_to backup
-            fi
-        fi
-    else
-        if (( main_up )); then
-            OK_COUNT=$((OK_COUNT + 1))
-            info "main uplink is back ($OK_COUNT/$OK_THRESHOLD)"
-        else
-            OK_COUNT=0
-        fi
-
-        if (( OK_COUNT >= OK_THRESHOLD )) && switch_allowed; then
-            switch_to main
-        fi
-    fi
-
-    # Re-assert the failover rule in case it was removed behind our back,
+    load_uplinks
+    step
+    # Re-assert the failover rule in case it was changed behind our back,
     # and report missing base rules (e.g. after 'ip rule flush').
-    apply_state_rule "$STATE"
+    apply_override
     check_base_rules
 
     (( RUN_ONCE )) && break

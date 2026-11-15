@@ -1,0 +1,118 @@
+#!/bin/sh
+# udhcpc script for uplink interfaces: the stock script, except that the
+# default route goes into a per-interface routing table instead of the main
+# table, selected by a policy rule.
+#
+# Configure in /etc/network/interfaces (ifup passes the options as IF_*):
+#
+#   iface eth0.3 inet dhcp
+#       script /etc/udhcpc/uplink.script
+#       uplink-table 101        # routing table for this uplink's default route
+#       uplink-pref 1020        # rule preference; lower wins
+#
+#   iface eth0.2 inet dhcp
+#       script /etc/udhcpc/uplink.script
+#       uplink-table 102
+#       uplink-pref 1030
+#
+# Rules installed:
+#   1000            lookup main suppress_prefixlength 0  (all but default routes)
+#   <uplink-pref>   lookup <uplink-table>
+#
+# The uplink with the lowest preference that holds a lease carries the
+# default traffic; when it loses its lease its table is emptied and the next
+# one takes over. uplink-failover.sh adds a rule between these (pref 1010 by
+# default) to prefer the backup when the main uplink is up but not working.
+#
+# The uplink's state is published in /var/run/uplink/<interface> for
+# uplink-failover.sh, as KEY=value lines:
+#   TABLE=101
+#   PREF=1020
+#   GATEWAY=192.168.101.1     (empty while there is no lease)
+#
+# Without uplink-table this behaves exactly like the stock script.
+
+STOCK=/usr/share/udhcpc/default.script
+STATE_DIR=/var/run/uplink
+MAIN_ONLY_PREF=1000
+TABLE="${IF_UPLINK_TABLE:-}"
+PREF="${IF_UPLINK_PREF:-}"
+
+[ -n "$TABLE" ] || exec "$STOCK" "$@"
+
+if [ -z "$PREF" ]; then
+	echo "uplink.script: $interface: uplink-table set without uplink-pref" >&2
+	exec "$STOCK" "$@"
+fi
+
+# ensure_rule <pref> <expected 'ip rule show' text> <ip rule add args...>
+ensure_rule() {
+	pref="$1"; want="$2"; shift 2
+	have=$(ip -4 rule show | sed -n "s/^$pref:[[:space:]]*//p" | sed 's/[[:space:]]*$//')
+	[ "$have" = "$want" ] && return 0
+	while ip -4 rule del pref "$pref" 2>/dev/null; do :; done
+	ip -4 rule add pref "$pref" "$@"
+}
+
+# write_state <gateway or empty>
+write_state() {
+	mkdir -p "$STATE_DIR"
+	printf 'TABLE=%s\nPREF=%s\nGATEWAY=%s\n' "$TABLE" "$PREF" "$1" \
+		> "$STATE_DIR/$interface.tmp" &&
+		mv -f "$STATE_DIR/$interface.tmp" "$STATE_DIR/$interface"
+}
+
+event="$1"
+gw=""
+
+case "$event" in
+	bound|renew)
+		if [ -n "$staticroutes" ]; then
+			# RFC 3442: with classless static routes the router option is
+			# ignored and the default route, if any, is 0.0.0.0/0 in there.
+			# Take it out so the stock script does not put it in main.
+			kept=""
+			set -- $staticroutes
+			while [ -n "$1" ] && [ -n "$2" ]; do
+				if [ "$1" = "0.0.0.0/0" ]; then
+					[ -n "$gw" ] || gw="$2"
+				else
+					kept="$kept $1 $2"
+				fi
+				shift 2
+			done
+			staticroutes="${kept# }"
+		elif [ -n "$router" ]; then
+			set -- $router
+			gw="$1"
+		fi
+		;;
+esac
+
+# Let the stock script configure the address, DNS and static routes, but
+# never a default route in the main table.
+unset router
+export staticroutes
+"$STOCK" "$event"
+status=$?
+
+case "$event" in
+	bound|renew)
+		if [ -n "$gw" ]; then
+			ip -4 route replace default via "$gw" dev "$interface" table "$TABLE"
+		else
+			ip -4 route flush table "$TABLE" 2>/dev/null
+		fi
+		ensure_rule "$MAIN_ONLY_PREF" "from all lookup main suppress_prefixlength 0" \
+			lookup main suppress_prefixlength 0
+		ensure_rule "$PREF" "from all lookup $TABLE" lookup "$TABLE"
+		write_state "$gw"
+		;;
+	deconfig|leasefail|nak)
+		# Rules stay: an empty table simply falls through to the next uplink.
+		ip -4 route flush table "$TABLE" 2>/dev/null
+		write_state ""
+		;;
+esac
+
+exit $status

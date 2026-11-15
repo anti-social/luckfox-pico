@@ -12,6 +12,16 @@
 / {
 	model = "Luckfox Pico Mini";
 	compatible = "rockchip,rv1103g-38x38-ipc-v10", "rockchip,rv1103";
+
+	/* No kernel console: UART2 is a regular ttyS2 port */
+	chosen {
+		bootargs = "root=/dev/mmcblk1p7 rootwait snd_soc_core.prealloc_buffer_size_kbytes=16 coherent_pool=0";
+	};
+};
+
+/*******FIQ Debugger*******/
+&fiq_debugger {
+	status = "disabled";
 };
 
 /**********SFC**********/
@@ -74,6 +84,12 @@
 };
 
 /**********UART**********/
+/* UART2_M1 */
+&uart2 {
+	status = "okay";
+	pinctrl-0 = <&uart2m1_xfer>;
+};
+
 /* UART3_M1 */
 &uart3 {
 	status = "okay";

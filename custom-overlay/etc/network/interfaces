@@ -3,6 +3,10 @@ iface lo inet loopback
 
 auto eth0
 iface eth0 inet dhcp
+    script /etc/udhcpc/uplink.script
+    uplink-name strl
+    uplink-table 101
+    uplink-pref 1020
 
 auto eth0:0
 iface eth0:0 inet static

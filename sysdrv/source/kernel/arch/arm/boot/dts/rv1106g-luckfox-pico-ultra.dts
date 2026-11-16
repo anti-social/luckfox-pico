@@ -72,6 +72,69 @@
 	status = "okay";
 };
 
+/**********UART**********/
+/* UART3_M0: TX GPIO1_A0, RX GPIO1_A1 */
+&uart3 {
+	status = "okay";
+	pinctrl-0 = <&uart3m0_xfer>;
+};
+
+/* UART4_M0: RX GPIO1_B0, TX GPIO1_B1 */
+&uart4 {
+	status = "okay";
+	pinctrl-0 = <&uart4m0_xfer>;
+};
+
+/* UART5_M1: RX GPIO1_D2, TX GPIO1_D3 (shared with RGB, disabled below) */
+&uart5 {
+	status = "okay";
+	pinctrl-0 = <&uart5m1_xfer>;
+};
+
+/**********I2C**********/
+/* I2C4_M1: SCL GPIO1_C2, SDA GPIO1_C3 (shared with RGB, disabled below) */
+&i2c4 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c4m1_xfer>;
+	/delete-property/ pinctrl-1;
+};
+
+/**********RGB**********/
+/* Display pipeline off: its pins are used by UART5_M1 and I2C4_M1 */
+&panel {
+	status = "disabled";
+};
+
+&backlight {
+	status = "disabled";
+};
+
+&pwm1 {
+	status = "disabled";
+};
+
+&rgb {
+	status = "disabled";
+};
+
+&rgb_in_vop {
+	status = "disabled";
+};
+
+&vop {
+	status = "disabled";
+};
+
+&display_subsystem {
+	status = "disabled";
+};
+
+/* Touch panel goes with the screen */
+&GT911 {
+	status = "disabled";
+};
+
 /**********SPI**********/
 &spi0 {
 	status = "disabled";

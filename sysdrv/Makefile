@@ -283,6 +283,7 @@ SYSDRV_BUSYBOX_OBJS_OUTPUT_DIR ?= $(BUSYBOX_DIR)/objs_$(BUSYBOX_CFG)
 BUILDROOT_CFG ?= config_normal
 BUILDROOT_VER ?= buildroot-2023.02.6
 BUILDROOT_DIR := $(SYSDRV_DIR)/source/buildroot
+SYSDRV_BUILDROOT_OUT_DIR ?= $(BUILDROOT_DIR)/$(BUILDROOT_VER)/output
 
 CUSTOM_VER ?= custom
 
@@ -299,12 +300,12 @@ export OUT_BOARD:=board_$(SYSDRV_LIB_TYPE)_$(CHIP)
 export OUT_IMAGE:=image_$(SYSDRV_LIB_TYPE)_$(CHIP)
 export OUT_ROOTFS:=rootfs_$(SYSDRV_LIB_TYPE)_$(CHIP)
 
-SYSDRV_DIR_OUT_IMAGE := $(SYSDRV_DIR)/out/$(OUT_IMAGE)
-SYSDRV_DIR_OUT_BOARD := $(SYSDRV_DIR)/out/bin/$(OUT_BOARD)
-SYSDRV_DIR_OUT_PC := $(SYSDRV_DIR)/out/bin/pc
-SYSDRV_DIR_OUT_ROOTFS:=$(SYSDRV_DIR)/out/$(OUT_ROOTFS)
+SYSDRV_DIR_OUT_IMAGE := $(SYSDRV_OUT_DIR)/$(OUT_IMAGE)
+SYSDRV_DIR_OUT_BOARD := $(SYSDRV_OUT_DIR)/bin/$(OUT_BOARD)
+SYSDRV_DIR_OUT_PC := $(SYSDRV_OUT_DIR)/bin/pc
+SYSDRV_DIR_OUT_ROOTFS:=$(SYSDRV_OUT_DIR)/$(OUT_ROOTFS)
 
-SYSDRV_KERNEL_MOD_PATH:=$(SYSDRV_DIR)/out/kernel_drv_ko
+SYSDRV_KERNEL_MOD_PATH:=$(SYSDRV_OUT_DIR)/kernel_drv_ko
 SYSDRV_ROOTFS_OUT_IMAGE := $(SYSDRV_DIR_OUT_IMAGE)/rootfs_base.img
 SYSDRV_UBOOT_ENV_CFG_FILE :=$(SYSDRV_DIR_OUT_IMAGE)/.env.txt
 
@@ -511,7 +512,7 @@ endif
 
 kernel_clean:
 	$(MAKE) O=$(SYSDRV_KERNEL_OBJS_OUTPUT_DIR) -C $(KERNEL_DIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) distclean
-	@-rm -rf $(SYSDRV_DIR)/source/objs_*
+	@-rm -rf $(SYSDRV_OBJS_DIR)/objs_*
 	@-rm -rf $(SYSDRV_KERNEL_MOD_PATH) $(KERNEL_DIR_DRV_KO)
 
 ##########################################################################################
@@ -585,13 +586,13 @@ busybox_clean:
 
 buildroot_menuconfig:
 	@echo -e "$(C_GREEN) ==sysdrv== buildroot memnuconfig   $(C_NORMAL)"
-	$(MAKE) $(BUILDROOT_DEFCONFIG) -C $(BUILDROOT_DIR)/$(BUILDROOT_VER)
-	$(MAKE) menuconfig -C $(BUILDROOT_DIR)/$(BUILDROOT_VER)
-#	$(MAKE) source -C $(BUILDROOT_DIR)/$(BUILDROOT_VER)
+	$(MAKE) $(BUILDROOT_DEFCONFIG) -C $(BUILDROOT_DIR)/$(BUILDROOT_VER) O=$(SYSDRV_BUILDROOT_OUT_DIR)
+	$(MAKE) menuconfig -C $(BUILDROOT_DIR)/$(BUILDROOT_VER) O=$(SYSDRV_BUILDROOT_OUT_DIR)
+#	$(MAKE) source -C $(BUILDROOT_DIR)/$(BUILDROOT_VER) O=$(SYSDRV_BUILDROOT_OUT_DIR)
 
 buildroot_savedefconfig:
 	@echo -e "$(C_GREEN) ==sysdrv== buildroot savedefconfig   $(C_NORMAL)"
-	$(MAKE) savedefconfig -C $(BUILDROOT_DIR)/$(BUILDROOT_VER) 
+	$(MAKE) savedefconfig -C $(BUILDROOT_DIR)/$(BUILDROOT_VER) O=$(SYSDRV_BUILDROOT_OUT_DIR)
 
 buildroot_create:
 	@echo -e "$(C_GREEN) ==sysdrv== buildroot create   $(C_NORMAL)"
@@ -624,28 +625,28 @@ buildroot: prepare
 		cp ${BUSYBOX_PATCH_PATH}/0010-halt-Support-rebooting-with-arg.patch $(BUILDROOT_DIR)/$(BUILDROOT_VER)/package/busybox/ ;\
 	);
 
-	$(MAKE) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) $(BUILDROOT_DEFCONFIG) -C $(BUILDROOT_DIR)/$(BUILDROOT_VER) 
+	$(MAKE) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) $(BUILDROOT_DEFCONFIG) -C $(BUILDROOT_DIR)/$(BUILDROOT_VER) O=$(SYSDRV_BUILDROOT_OUT_DIR)
 	$(SYSDRV_DIR)/tools/board/mirror_select/buildroot_mirror_select.sh $(BUILDROOT_DIR)/$(BUILDROOT_VER)/.config
-	$(MAKE) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) source -C $(BUILDROOT_DIR)/$(BUILDROOT_VER) 
-	$(MAKE) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) -j$(SYSDRV_JOBS) -C $(BUILDROOT_DIR)/$(BUILDROOT_VER) 
+	$(MAKE) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) source -C $(BUILDROOT_DIR)/$(BUILDROOT_VER) O=$(SYSDRV_BUILDROOT_OUT_DIR)
+	$(MAKE) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) -j$(SYSDRV_JOBS) -C $(BUILDROOT_DIR)/$(BUILDROOT_VER) O=$(SYSDRV_BUILDROOT_OUT_DIR)
 
 ifeq ($(SYSDRV_BUILD_RAMDISK_FLAG),YES)
-    tar xf $(SYSDRV_DIR)/tools/board/rootfs_script.tar -C $(BUILDROOT_DIR)/$(BUILDROOT_VER)/output/target
+    tar xf $(SYSDRV_DIR)/tools/board/rootfs_script.tar -C $(SYSDRV_BUILDROOT_OUT_DIR)/target
 	ifneq ($(OUTPUT_SYSDRV_RAMDISK_TINY_ROOTFS_DIR),)
 		$(call MAROC_COPY_PKG_TO_SYSDRV_OUTPUT, $(OUTPUT_SYSDRV_RAMDISK_TINY_ROOTFS_DIR), \
 			$(SYSDRV_DIR)/tools/board/buildroot/busybox/init \
-			$(BUILDROOT_DIR)/$(BUILDROOT_VER)/output/target)
+			$(SYSDRV_BUILDROOT_OUT_DIR)/target)
 	else
 		$(call MAROC_COPY_PKG_TO_SYSDRV_OUTPUT, $(SYSDRV_DIR_OUT_ROOTFS), \
 			$(SYSDRV_DIR)/tools/board/buildroot/busybox/init \
-			$(BUILDROOT_DIR)/$(BUILDROOT_VER)/output/target)
+			$(SYSDRV_BUILDROOT_OUT_DIR)/target)
 	endif
 else
-	tar xf $(BUILDROOT_DIR)/$(BUILDROOT_VER)/output/images/rootfs.tar -C $(SYSDRV_DIR_OUT_ROOTFS)
+	tar xf $(SYSDRV_BUILDROOT_OUT_DIR)/images/rootfs.tar -C $(SYSDRV_DIR_OUT_ROOTFS)
 endif
 
 buildroot_clean:
-	$(AT)rm -rf $(BUILDROOT_DIR)/$(BUILDROOT_VER) 
+	$(AT)rm -rf $(BUILDROOT_DIR)/$(BUILDROOT_VER) $(SYSDRV_BUILDROOT_OUT_DIR)
 
 ##########################################################################################
 #   build custom
@@ -720,20 +721,20 @@ rootfs: $(ROOTFS_BUILD_ENV)
 	@echo -e "$(C_GREEN) ==sysdrv== build rootfs  $(C_NORMAL)"
 	#@if [ "$(TARGET_ROOTFS)" = "custom" ]; then \
 	#	test -d $(SYSDRV_DIR)/tools/board/custom_rootfs || ( \
-	#		cp -r $(SYSDRV_DIR)/tools/board/custom_rootfs/ $(SYSDRV_DIR)/out/$(OUT_ROOTFS) ; \
+	#		cp -r $(SYSDRV_DIR)/tools/board/custom_rootfs/ $(SYSDRV_OUT_DIR)/$(OUT_ROOTFS) ; \
 	#	); \
 	#else \
 	#	make -C $(SYSDRV_DIR) strip \
 	#fi
 
-	pushd $(SYSDRV_DIR)/out;tar cf $(OUT_ROOTFS).tar $(OUT_ROOTFS);popd
+	pushd $(SYSDRV_OUT_DIR);tar cf $(OUT_ROOTFS).tar $(OUT_ROOTFS);popd
 	@# RK_PARTITION_FS_TYPE_CFG is defined outside of sysdrv,
 	@# so if defined RK_PARTITION_FS_TYPE_CFG, we ignore SYSDRV_ROOTFS_BUILD_TARGET
 	@test "$(ROOTFS_PART_SIZE)" = "FAIL" || \
 		test "$(RK_PARTITION_FS_TYPE_CFG)x" != "x" || \
 		make -C $(SYSDRV_DIR) $(SYSDRV_ROOTFS_BUILD_TARGET)
-	$(call MAROC_COPY_PKG_TO_SYSDRV_OUTPUT, $(OUTPUT_ROOTFS_SOURCE_DIR), $(SYSDRV_DIR)/out/$(OUT_ROOTFS).tar )
-	$(call MAROC_COPY_PKG_TO_SYSDRV_OUTPUT, $(OUTPUT_ROOTFS_TOOLS_DIR), $(SYSDRV_DIR)/out/bin )
+	$(call MAROC_COPY_PKG_TO_SYSDRV_OUTPUT, $(OUTPUT_ROOTFS_SOURCE_DIR), $(SYSDRV_OUT_DIR)/$(OUT_ROOTFS).tar )
+	$(call MAROC_COPY_PKG_TO_SYSDRV_OUTPUT, $(OUTPUT_ROOTFS_TOOLS_DIR), $(SYSDRV_OUT_DIR)/bin )
 	@echo -e "$(C_GREEN) ==sysdrv== finish sysdrv build  $(C_NORMAL)"
 
 strip:
@@ -777,9 +778,9 @@ rootfs_initramfs:
 
 rootfs_clean:
 	$(AT)rm $(SYSDRV_DIR_OUT_ROOTFS)/ -rf
-	test ! -d $(BUILDROOT_DIR)/$(BUILDROOT_VER)/output/target  || (\
-		rm -rf $(BUILDROOT_DIR)/$(BUILDROOT_VER)/output/target ;\
-		find $(BUILDROOT_DIR)/$(BUILDROOT_VER) -name ".stamp_target_installed" -exec rm {} \; ;\
+	test ! -d $(SYSDRV_BUILDROOT_OUT_DIR)/target  || (\
+		rm -rf $(SYSDRV_BUILDROOT_OUT_DIR)/target ;\
+		find $(SYSDRV_BUILDROOT_OUT_DIR) -name ".stamp_target_installed" -exec rm {} \; ;\
 	);
 
 ##########################################################################################
@@ -815,7 +816,7 @@ endif
 #	clean out
 ##########################################################################################
 out_clean:
-	@rm $(SYSDRV_DIR)/out -rf
+	@rm $(SYSDRV_OUT_DIR) -rf
 
 # printvars prints all the variables currently defined in our
 # Makefiles. Alternatively, if a non-empty VARS variable is passed,

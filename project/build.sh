@@ -35,7 +35,6 @@ GLOBAL_SDK_VERSION=""
 WIFI_NEW_CONF=${SDK_APP_DIR}/wifi_app/wpa_supplicant_new.conf
 WIFI_CONF=${SDK_APP_DIR}/wifi_app/wpa_supplicant.conf
 BUILDROOT_PATH=${SDK_SYSDRV_DIR}/source/buildroot/buildroot-2023.02.6
-BUILDROOT_CONFIG_FILE=${BUILDROOT_PATH}/.config
 SDK_CONFIG_DIR=${SDK_ROOT_DIR}/config
 DTS_CONFIG=${SDK_CONFIG_DIR}/dts_config
 KERNEL_DEFCONFIG=${SDK_CONFIG_DIR}/kernel_defconfig
@@ -49,25 +48,67 @@ export RK_JOBS=$(($(getconf _NPROCESSORS_ONLN) / 2 + 1))
 export RK_BUILD_VERSION_TYPE=RELEASE
 
 export SDK_ROOT_DIR=$SDK_ROOT_DIR
-export RK_PROJECT_OUTPUT=$SDK_ROOT_DIR/output/out
 export RK_PROJECT_TOP_DIR=$PROJECT_TOP_DIR
-export RK_PROJECT_PATH_MEDIA=$SDK_ROOT_DIR/output/out/media_out
-export RK_PROJECT_PATH_SYSDRV=$SDK_ROOT_DIR/output/out/sysdrv_out
-export RK_PROJECT_PATH_APP=$SDK_ROOT_DIR/output/out/app_out
-export RK_PROJECT_PATH_MCU=$SDK_ROOT_DIR/output/out/mcu_out
-export RK_PROJECT_PATH_PC_TOOLS=$SDK_ROOT_DIR/output/out/sysdrv_out/pc
-export RK_PROJECT_OUTPUT_IMAGE=$SDK_ROOT_DIR/output/image
-export RK_PROJECT_PATH_RAMDISK=$SDK_ROOT_DIR/output/out/ramdisk
-export RK_PROJECT_PATH_FASTBOOT=$SDK_ROOT_DIR/output/out/fastboot
-export RK_PROJECT_PATH_RAMDISK_TINY_ROOTFS=$RK_PROJECT_PATH_RAMDISK/tiny_rootfs
 
-export PATH=$RK_PROJECT_PATH_PC_TOOLS:$PATH
+# Each board config gets its own build tree under output/<board>/, so
+# switching boards with "./build.sh lunch" doesn't require a clean.
+# Called once the board config is known.
+function __SET_BOARD_OUTPUT_PATHS() {
+	local board_name
+	board_name=$(basename "$(realpath "$BOARD_CONFIG")" .mk)
+	export RK_BOARD_NAME=${board_name#BoardConfig-}
+	export RK_BOARD_OUTPUT=$SDK_ROOT_DIR/output/$RK_BOARD_NAME
 
-export RK_PROJECT_FILE_ROOTFS_SCRIPT=$RK_PROJECT_OUTPUT/S20linkmount
-export RK_PROJECT_FILE_OEM_SCRIPT=$RK_PROJECT_OUTPUT/S21appinit
-export RK_PROJECT_FILE_RECOVERY_SCRIPT=$RK_PROJECT_PATH_RAMDISK_TINY_ROOTFS/etc/init.d/S15linkmount_recovery
-export RK_PROJECT_FILE_RECOVERY_LUNCH_SCRIPT=$RK_PROJECT_PATH_RAMDISK_TINY_ROOTFS/etc/init.d/S99lunch_recovery
-export RK_PROJECT_FILE_SYSDRV_MCU_BIN=$RK_PROJECT_PATH_MCU/rtthread.bin
+	export RK_PROJECT_OUTPUT=$RK_BOARD_OUTPUT/out
+	export RK_PROJECT_PATH_MEDIA=$RK_PROJECT_OUTPUT/media_out
+	export RK_PROJECT_PATH_SYSDRV=$RK_PROJECT_OUTPUT/sysdrv_out
+	export RK_PROJECT_PATH_APP=$RK_PROJECT_OUTPUT/app_out
+	export RK_PROJECT_PATH_MCU=$RK_PROJECT_OUTPUT/mcu_out
+	export RK_PROJECT_PATH_PC_TOOLS=$RK_PROJECT_OUTPUT/sysdrv_out/pc
+	export RK_PROJECT_OUTPUT_IMAGE=$RK_BOARD_OUTPUT/image
+	export RK_PROJECT_PATH_RAMDISK=$RK_PROJECT_OUTPUT/ramdisk
+	export RK_PROJECT_PATH_FASTBOOT=$RK_PROJECT_OUTPUT/fastboot
+	export RK_PROJECT_PATH_RAMDISK_TINY_ROOTFS=$RK_PROJECT_PATH_RAMDISK/tiny_rootfs
+
+	# Intermediate sysdrv build dirs (see sysdrv/Makefile.param)
+	export SYSDRV_OUT_DIR=$RK_BOARD_OUTPUT/sysdrv
+	export SYSDRV_OBJS_DIR=$RK_BOARD_OUTPUT
+	export SYSDRV_BUILDROOT_OUT_DIR=$RK_BOARD_OUTPUT/buildroot
+	BUILDROOT_CONFIG_FILE=${SYSDRV_BUILDROOT_OUT_DIR}/.config
+
+	export PATH=$RK_PROJECT_PATH_PC_TOOLS:$PATH
+
+	export RK_PROJECT_FILE_ROOTFS_SCRIPT=$RK_PROJECT_OUTPUT/S20linkmount
+	export RK_PROJECT_FILE_OEM_SCRIPT=$RK_PROJECT_OUTPUT/S21appinit
+	export RK_PROJECT_FILE_RECOVERY_SCRIPT=$RK_PROJECT_PATH_RAMDISK_TINY_ROOTFS/etc/init.d/S15linkmount_recovery
+	export RK_PROJECT_FILE_RECOVERY_LUNCH_SCRIPT=$RK_PROJECT_PATH_RAMDISK_TINY_ROOTFS/etc/init.d/S99lunch_recovery
+	export RK_PROJECT_FILE_SYSDRV_MCU_BIN=$RK_PROJECT_PATH_MCU/rtthread.bin
+
+	OTA_SCRIPT_PATH=$RK_PROJECT_PATH_RAMDISK
+	ENV_CFG_FILE=$RK_PROJECT_OUTPUT_IMAGE/.env.txt
+}
+
+# output/image and output/out stay as symlinks to the selected board's dirs,
+# so rkflash.sh and other tools keep working.
+function __LINK_BOARD_OUTPUT() {
+	local name link
+	for name in image out; do
+		link=$SDK_ROOT_DIR/output/$name
+		if [ -d "$link" ] && [ ! -L "$link" ]; then
+			# Pre-split layout: adopt it as the current board's output
+			if [ -e "$RK_BOARD_OUTPUT/$name" ]; then
+				msg_error "Both $link and $RK_BOARD_OUTPUT/$name exist, move or remove one of them"
+				exit 1
+			fi
+			msg_warn "Moving $link to $RK_BOARD_OUTPUT/$name"
+			mkdir -p "$RK_BOARD_OUTPUT"
+			mv "$link" "$RK_BOARD_OUTPUT/$name"
+		fi
+		mkdir -p "$RK_BOARD_OUTPUT/$name"
+		ln -rsfn "$RK_BOARD_OUTPUT/$name" "$link"
+	done
+}
+
 export RK_PROJECT_TOOLS_MKFS_SQUASHFS=mkfs_squashfs.sh
 export RK_PROJECT_TOOLS_MKFS_EXT4=mkfs_ext4.sh
 export RK_PROJECT_TOOLS_MKFS_UBIFS=mkfs_ubi.sh
@@ -77,8 +118,6 @@ export RK_PROJECT_TOOLS_MKFS_EROFS=mkfs_erofs.sh
 export RK_PROJECT_TOOLS_MKFS_INITRAMFS=mkfs_initramfs.sh
 
 RK_PROJECT_ROOTFS_TYPE=""
-OTA_SCRIPT_PATH=$RK_PROJECT_PATH_RAMDISK
-ENV_CFG_FILE=$RK_PROJECT_OUTPUT_IMAGE/.env.txt
 ENV_SIZE=""
 ENV_OFFSET=""
 
@@ -377,6 +416,9 @@ function build_select_board() {
 	ln -rfs $TARGET_PRODUCT_DIR/$RK_BUILD_TARGET_BOARD $BOARD_CONFIG
 	#cp $TARGET_PRODUCT_DIR/$RK_BUILD_TARGET_BOARD $BOARD_CONFIG
 	msg_info "switching to board: $(realpath $BOARD_CONFIG)"
+	__SET_BOARD_OUTPUT_PATHS
+	__LINK_BOARD_OUTPUT
+	msg_info "build output: $RK_BOARD_OUTPUT"
 
 	if [ "$1" = "LUNCH-FORCE" ]; then
 		finish_build
@@ -1299,9 +1341,12 @@ function build_clean() {
 		make distclean -C ${SDK_SYSDRV_DIR}
 		make distclean -C ${SDK_MEDIA_DIR}
 		make distclean -C ${SDK_APP_DIR}
-		rm -rf ${RK_PROJECT_OUTPUT_IMAGE} ${RK_PROJECT_OUTPUT}
+		# Only the current board's build tree; other boards and
+		# anything else kept in output/ are left alone
+		rm -rf ${RK_BOARD_OUTPUT}
+		rm -f ${SDK_ROOT_DIR}/output/image ${SDK_ROOT_DIR}/output/out
 		rm -rf ${DTS_CONFIG} ${KERNEL_DEFCONFIG} ${BUILDROOT_DEFCONFIG}
-		rm -rf ${SDK_ROOT_DIR}/output ${SDK_ROOT_DIR}/config
+		rm -rf ${SDK_ROOT_DIR}/config
 		rm -rf ${SDK_ROOT_DIR}/sysdrv/source/kernel/out
 		rm -rf ${BOARD_CONFIG}
 		if [ -d ${SDK_SYSDRV_DIR}/source/buildroot ] && [ "$LF_TARGET_ROOTFS" = "buildroot" ]; then
@@ -1309,9 +1354,6 @@ function build_clean() {
 		fi
 		if [ -d ${SDK_SYSDRV_DIR}/source/busybox ]; then
 			rm -rf ${SDK_SYSDRV_DIR}/source/busybox
-		fi
-		if [ -d ${SDK_SYSDRV_DIR}/source/objs_kernel ]; then
-			rm -rf ${SDK_SYSDRV_DIR}/source/objs_kernel
 		fi
 		;;
 	*)
@@ -1539,7 +1581,7 @@ EOF
 	fi
 
 	echo "Copying kernel modules into the right place"
-    __COPY_FILES $SDK_SYSDRV_DIR/source/objs_kernel/drv_ko/lib $RK_PROJECT_PACKAGE_ROOTFS_DIR/lib
+    __COPY_FILES $SYSDRV_OBJS_DIR/objs_kernel/drv_ko/lib $RK_PROJECT_PACKAGE_ROOTFS_DIR/lib
     rm -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/lib/modules/*/build
     rm -f $RK_PROJECT_PACKAGE_ROOTFS_DIR/lib/modules/*/source
 }
@@ -2748,6 +2790,8 @@ if [ ! -e "$BOARD_CONFIG" ]; then
 	fi
 fi
 [ -L "$BOARD_CONFIG" ] && source $BOARD_CONFIG
+__SET_BOARD_OUTPUT_PATHS
+__LINK_BOARD_OUTPUT
 __LINK_DEFCONFIG_FROM_BOARD_CFG
 export RK_PROJECT_BOARD_DIR=$(dirname $(realpath $BOARD_CONFIG))
 export RK_PROJECT_TOOLCHAIN_CROSS=$RK_TOOLCHAIN_CROSS

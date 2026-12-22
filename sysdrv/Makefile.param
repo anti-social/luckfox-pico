@@ -42,7 +42,12 @@ $(info ************************************************************************)
 $(error *ERROR*)
 endif
 
-PATH:=$(CURRENT_DIR)/tools/pc/uboot_tools:$(CURRENT_DIR)/out/bin/pc:$(PATH)
+# Build output locations. build.sh points them at output/<board>/ so that
+# builds for different boards do not overwrite each other.
+export SYSDRV_OUT_DIR ?= $(CURRENT_DIR)/out
+export SYSDRV_OBJS_DIR ?= $(CURRENT_DIR)/source
+
+PATH:=$(CURRENT_DIR)/tools/pc/uboot_tools:$(SYSDRV_OUT_DIR)/bin/pc:$(PATH)
 PATH:=$(CURRENT_DIR)/tools/pc/toolkits:$(PATH)
 
 ################################################################################
@@ -83,10 +88,10 @@ SYSDRV_CROSS_CFLAGS += -mtune=cortex-a76.cortex-a55
 endif
 
 ifeq ($(SYSDRV_BUILD_RECOVERY),y)
-export SYSDRV_KERNEL_OBJS_OUTPUT_DIR := $(CURRENT_DIR)/source/objs_kernel_recovery
+export SYSDRV_KERNEL_OBJS_OUTPUT_DIR := $(SYSDRV_OBJS_DIR)/objs_kernel_recovery
 export SYSDRV_KERNEL_UPDATE_DTB := n
 endif
-export SYSDRV_KERNEL_OBJS_OUTPUT_DIR ?= $(CURRENT_DIR)/source/objs_kernel
+export SYSDRV_KERNEL_OBJS_OUTPUT_DIR ?= $(SYSDRV_OBJS_DIR)/objs_kernel
 
 ################################################################################
 ##   Public function and export

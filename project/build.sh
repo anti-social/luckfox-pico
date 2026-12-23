@@ -2522,6 +2522,30 @@ function post_overlay() {
 	done
 }
 
+# Buildroot copies the BR2_ROOTFS_OVERLAY dirs (e.g. custom-overlay) into the
+# rootfs, but has no install hook for them. Run an overlay's optional
+# .install.sh here, after post_overlay: the board overlays replace files such
+# as /etc/shadow that the hook may edit.
+function post_rootfs_overlay_hooks() {
+	local rootfs=$RK_PROJECT_PACKAGE_ROOTFS_DIR overlays dir
+
+	# Copied by buildroot along with the overlay, not part of the rootfs
+	rm -f "$rootfs/.install.sh"
+
+	[ "$LF_TARGET_ROOTFS" = "buildroot" ] && [ -f "$BUILDROOT_CONFIG_FILE" ] || return 0
+	overlays=$(sed -n 's/^BR2_ROOTFS_OVERLAY="\(.*\)"$/\1/p' "$BUILDROOT_CONFIG_FILE")
+	for dir in $overlays; do
+		case "$dir" in
+		/*) ;;
+		*) dir=$BUILDROOT_PATH/$dir ;;
+		esac
+		if [ -x "$dir/.install.sh" ]; then
+			msg_info "Running overlay install hook: $dir/.install.sh"
+			"$dir/.install.sh" "$rootfs"
+		fi
+	done
+}
+
 function __RUN_PRE_BUILD_OEM_SCRIPT() {
 	local tmp_path
 	tmp_path=$(realpath $BOARD_CONFIG)
@@ -2578,6 +2602,7 @@ function build_firmware() {
 
 	__RUN_POST_BUILD_SCRIPT
 	post_overlay
+	post_rootfs_overlay_hooks
 
 	if [ -n "$GLOBAL_INITRAMFS_BOOT_NAME" ]; then
 		build_mkimg boot $RK_PROJECT_PACKAGE_ROOTFS_DIR
